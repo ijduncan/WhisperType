@@ -62,15 +62,19 @@ class StreamingTranscriber:
         get_audio: Callable[[], np.ndarray],
         transcribe: TranscribeFn,
         vad: VadFn,
+        short_vad: Optional[VadFn] = None,
         sample_rate: int = 16000,
         pause_s: float = 0.7,
         poll_s: float = 0.4,
         min_piece_s: float = 1.0,
         prompt_chars: int = 200,
+        max_wait_s: float = 8.0,
     ):
         self._get_audio = get_audio
         self._transcribe = transcribe
         self._vad = vad
+        self._short_vad = short_vad
+        self._max_wait = int(max_wait_s * sample_rate)
         self._sr = sample_rate
         self._pause = int(pause_s * sample_rate)
         self._poll_s = poll_s
@@ -144,11 +148,11 @@ class StreamingTranscriber:
         # The VAD only closes a region after a full pause; a region still in
         # progress runs to the end of the audio. So any region ending clearly
         # before the end is finished speech followed by a pause.
-        open_margin = self._sr // 4
-        cut = None
-        for region in regions:
-            if region["end"] <= pending.size - open_margin:
-                cut = region["end"]
+        cut = self._last_closed(regions, pending.size)
+        if cut is None and self._short_vad and pending.size > self._max_wait:
+            # Talking for a while without a proper pause: cut at a brief one
+            # (between words or for breath) so this isn't all left to the end.
+            cut = self._last_closed(self._short_vad(pending), pending.size)
         if cut is None or cut < self._min_piece:
             return
         piece = pending[:cut]
@@ -158,6 +162,15 @@ class StreamingTranscriber:
               f"→ {time.time() - t0:.1f}s {text!r}")
         self._add(text)
         self._committed += cut
+
+    def _last_closed(self, regions: List[dict], size: int) -> Optional[int]:
+        """End of the last region followed by a pause, if any."""
+        open_margin = self._sr // 4
+        cut = None
+        for region in regions:
+            if region["end"] <= size - open_margin:
+                cut = region["end"]
+        return cut
 
     def _add(self, text: str) -> None:
         if text and text.strip():

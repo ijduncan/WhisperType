@@ -789,6 +789,7 @@ class WhisperType:
                 get_audio=self._audio_so_far,
                 transcribe=self._transcribe_audio,
                 vad=silero_vad(0.7, self.cfg["sample_rate"]),
+                short_vad=silero_vad(0.25, self.cfg["sample_rate"]),
                 sample_rate=self.cfg["sample_rate"],
             )
             self._streamer.start()

@@ -114,6 +114,19 @@ class StreamingTests(unittest.TestCase):
         streamer.finish(rec.audio())
         self.assertEqual(calls[-1], "And provide")
 
+    def test_long_speech_without_a_pause_is_cut_at_a_brief_one(self):
+        rec, streamer, calls = self.make([(0.2, 12.0)])
+        streamer._short_vad = lambda pending: [
+            {"start": 0, "end": seconds(6.0) - streamer._committed},
+            {"start": seconds(6.3) - streamer._committed, "end": pending.size},
+        ]
+        rec.advance_to(7.0)  # under the 8 s wait: still waiting for a pause
+        streamer.step()
+        self.assertEqual(calls, [])
+        rec.advance_to(9.0)
+        streamer.step()
+        self.assertEqual(calls, [(6.0, None)])
+
 
 class JunctionTests(unittest.TestCase):
     def test_lowercase_continuation_drops_the_cut_full_stop(self):
