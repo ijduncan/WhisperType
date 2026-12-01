@@ -21,11 +21,12 @@ import pyperclip
 import pystray
 from PIL import Image, ImageDraw
 
-from streaming import StreamingTranscriber, silero_vad
+from streaming import StreamingTranscriber, collapse_repeats, looks_stuck, silero_vad
 from mlx_backend import (
     MLX_DIRNAME,
     MLX_MODELS,
     fetch_mlx_model,
+    max_tokens_for,
     mlx_model_is_complete,
     mlx_supported,
 )
@@ -847,6 +848,7 @@ class WhisperType:
                 vad_filter=True,
                 beam_size=5,
                 initial_prompt=prompt,
+                max_new_tokens=max_tokens_for(len(audio) / self.cfg["sample_rate"]),
             )
             return "".join(s.text for s in segments).strip()
 
@@ -860,6 +862,8 @@ class WhisperType:
                 text = streamer.finish(audio)
             else:
                 text = self._transcribe_audio(audio)
+                if looks_stuck(text):
+                    text = collapse_repeats(text)
             print(f"[stt] {time.time() - t0:.1f}s after stop → {text!r}")
         except Exception as e:
             import traceback

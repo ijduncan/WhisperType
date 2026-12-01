@@ -2,7 +2,13 @@ import unittest
 
 import numpy as np
 
-from streaming import StreamingTranscriber, finish_sentence, join_piece
+from streaming import (
+    StreamingTranscriber,
+    collapse_repeats,
+    finish_sentence,
+    join_piece,
+    looks_stuck,
+)
 
 SR = 16000
 
@@ -126,6 +132,54 @@ class StreamingTests(unittest.TestCase):
         rec.advance_to(9.0)
         streamer.step()
         self.assertEqual(calls, [(6.0, None)])
+
+    def test_stuck_piece_is_retried_with_the_next_one(self):
+        rec, streamer, calls = self.make([(0.5, 4.0), (5.0, 9.0), (10.0, 14.0)])
+        replies = iter(["uno, tesla, tesla, tesla, tesla, tesla, tesla", "a doc from a meeting"])
+        streamer._transcribe = lambda audio, prompt: calls.append(round(audio.size / SR, 2)) or next(replies)
+        rec.advance_to(7.0)
+        streamer.step()  # first region: Whisper loops, nothing is kept
+        streamer.step()  # same audio, no new pause: not retried yet
+        self.assertEqual(calls, [4.0])
+        self.assertEqual(streamer.text, "")
+        rec.advance_to(12.0)
+        streamer.step()  # the next pause: both regions together
+        self.assertEqual(calls, [4.0, 9.0])
+        self.assertEqual(streamer.text, "a doc from a meeting")
+
+    def test_brief_pause_is_used_when_the_long_ones_came_too_early(self):
+        rec, streamer, calls = self.make([(0.2, 1.2), (1.9, 12.0)])
+        streamer._short_vad = lambda pending: [
+            {"start": 0, "end": seconds(1.2)},
+            {"start": seconds(1.9), "end": seconds(5.7)},
+            {"start": seconds(6.0), "end": pending.size},
+        ]
+        rec.advance_to(9.0)
+        streamer.step()
+        self.assertEqual(calls, [(5.7, None)])
+
+    def test_pieces_shorter_than_three_seconds_wait_for_more(self):
+        rec, streamer, calls = self.make([(0.2, 1.8), (2.6, 9.0)])
+        rec.advance_to(4.0)  # a 1.8 s phrase then a pause
+        streamer.step()
+        self.assertEqual(calls, [])
+
+
+class RepetitionTests(unittest.TestCase):
+    def test_detects_a_loop(self):
+        self.assertTrue(looks_stuck("I have a uno, " + "tesla, " * 40 + "t meeting"))
+        self.assertTrue(looks_stuck("thank you " * 6))
+
+    def test_normal_speech_is_not_a_loop(self):
+        self.assertFalse(looks_stuck("no, no, no, I said very very very good"))
+        self.assertFalse(looks_stuck("the data into the app so that people can search the data"))
+
+    def test_collapse_keeps_one_copy(self):
+        self.assertEqual(
+            collapse_repeats("I have a uno, " + "tesla, " * 40 + "meeting"),
+            "I have a uno, tesla, meeting",
+        )
+        self.assertEqual(collapse_repeats("thank you " * 6 + "bye"), "thank you bye")
 
 
 class JunctionTests(unittest.TestCase):

@@ -66,7 +66,7 @@ class StreamingTranscriber:
         sample_rate: int = 16000,
         pause_s: float = 0.7,
         poll_s: float = 0.4,
-        min_piece_s: float = 1.0,
+        min_piece_s: float = 3.0,
         prompt_chars: int = 200,
         max_wait_s: float = 8.0,
     ):
@@ -81,6 +81,7 @@ class StreamingTranscriber:
         self._min_piece = int(min_piece_s * sample_rate)
         self._prompt_chars = prompt_chars
         self._committed = 0  # samples already transcribed (or dropped as silence)
+        self._retry_from = 0  # don't re-cut at or before this sample
         self._text = ""
         self._pieces = 0
         self._stop = threading.Event()
@@ -114,6 +115,9 @@ class StreamingTranscriber:
             text = self._transcribe(tail, self._prompt())
             print(f"[stream] last piece {tail.size / self._sr:.1f}s "
                   f"→ {time.time() - t0:.1f}s")
+            if looks_stuck(text):
+                print(f"[stream] repetition in the last piece; collapsing it: {text[:120]!r}")
+                text = collapse_repeats(text)
             self._add(text)
         if self._pieces > 1:
             self._text = finish_sentence(self._text)
@@ -149,17 +153,26 @@ class StreamingTranscriber:
         # progress runs to the end of the audio. So any region ending clearly
         # before the end is finished speech followed by a pause.
         cut = self._last_closed(regions, pending.size)
-        if cut is None and self._short_vad and pending.size > self._max_wait:
+        too_short = cut is None or cut < self._min_piece
+        if too_short and self._short_vad and pending.size > self._max_wait:
             # Talking for a while without a proper pause: cut at a brief one
             # (between words or for breath) so this isn't all left to the end.
             cut = self._last_closed(self._short_vad(pending), pending.size)
         if cut is None or cut < self._min_piece:
             return
+        if self._committed + cut <= self._retry_from:
+            return  # waiting for more speech before retrying a stuck piece
         piece = pending[:cut]
         t0 = time.time()
         text = self._transcribe(piece, self._prompt())
         print(f"[stream] piece {self._pieces + 1}: {piece.size / self._sr:.1f}s "
               f"→ {time.time() - t0:.1f}s {text!r}")
+        if looks_stuck(text):
+            # Whisper got stuck repeating itself, usually on a short unclear
+            # stretch. Keep the audio and try again with what comes next.
+            print("[stream] repetition; retrying this audio with the next piece")
+            self._retry_from = self._committed + cut
+            return
         self._add(text)
         self._committed += cut
 
@@ -187,6 +200,46 @@ _CUT_STOP = re.compile(r"(\.\.\.|…|\.)$")
 _LEADING_ELLIPSIS = re.compile(r"^(\.\.\.|…)\s*")
 # Capitalised whatever the sentence, so they don't show a new one started.
 _ALWAYS_CAPITAL = {"I", "I'm", "I'll", "I've", "I'd"}
+
+
+def _repeat_runs(words: List[str], min_run: int):
+    """Yield (start, n, count) for each phrase of ``n`` words (1-4) repeated
+    back to back at least ``min_run`` times."""
+    norm = [re.sub(r"[^a-z0-9']", "", w.lower()) for w in words]
+    i = 0
+    while i < len(words):
+        found = None
+        for n in range(1, 5):
+            phrase = norm[i:i + n]
+            if len(phrase) < n or not any(phrase):
+                break
+            count = 1
+            while norm[i + count * n:i + (count + 1) * n] == phrase:
+                count += 1
+            if count >= min_run:
+                found = (i, n, count)
+                break
+        if found:
+            yield found
+            i += found[1] * found[2]
+        else:
+            i += 1
+
+
+def looks_stuck(text: str, min_run: int = 5) -> bool:
+    """True if Whisper fell into a repetition loop ("tesla, tesla, tesla, …")."""
+    return any(True for _ in _repeat_runs(text.split(), min_run))
+
+
+def collapse_repeats(text: str, min_run: int = 5) -> str:
+    """Keep one copy of each phrase Whisper repeated in a loop."""
+    words = text.split()
+    out, i = [], 0
+    for start, n, count in _repeat_runs(words, min_run):
+        out += words[i:start + n]
+        i = start + n * count
+    out += words[i:]
+    return " ".join(out)
 
 
 def join_piece(text: str, piece: str) -> str:

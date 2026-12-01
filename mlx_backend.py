@@ -53,6 +53,18 @@ def mlx_model_is_complete(path: str) -> bool:
     )
 
 
+def max_tokens_for(seconds: float) -> int | None:
+    """Most text tokens a stretch of speech this long could need.
+
+    Fast speech is about six tokens a second. Capping output this way stops a
+    repetition loop on a short clip from running to Whisper's 224-token limit,
+    which with retries can take many seconds. None past one 30 s window.
+    """
+    if seconds > 30:
+        return None
+    return min(224, 24 + int(8 * seconds))
+
+
 def _stub_word_timestamps() -> None:
     """Let ``mlx_whisper`` import without numba and scipy.
 
@@ -141,6 +153,10 @@ class MlxWhisper:
     ) -> str:
         import mlx_whisper
 
+        options = {}
+        cap = max_tokens_for(audio.size / 16000)
+        if cap:
+            options["sample_len"] = cap
         result = mlx_whisper.transcribe(
             audio,
             path_or_hf_repo=self.model_dir,
@@ -148,6 +164,7 @@ class MlxWhisper:
             verbose=None,
             condition_on_previous_text=False,
             initial_prompt=prompt or None,
+            **options,
         )
         return str(result.get("text", "")).strip()
 
