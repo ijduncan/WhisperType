@@ -70,18 +70,19 @@ class PromptIntegrationTests(unittest.TestCase):
         for engine in ("ct2", "mlx"):
             with self.subTest(engine=engine):
                 app = self.make_app(engine, style, [first, last])
-                audio = np.zeros(16000 * 2, dtype=np.float32)
+                audio = np.zeros(16000 * 5, dtype=np.float32)
                 streamer = StreamingTranscriber(
                     get_audio=lambda: audio,
                     transcribe=app._transcribe_audio,
-                    vad=lambda _pending: [{"start": 0, "end": 16000}],
+                    vad=lambda _pending: [{"start": 0, "end": 16000 * 3}],
                 )
                 streamer.step()
-                transcript = streamer.finish(np.zeros(16000 * 3, dtype=np.float32))
+                transcript = streamer.finish(np.zeros(16000 * 6, dtype=np.float32))
                 initial, following = self.prompts(app)
                 self.assertEqual(initial, style)
                 self.assertTrue(following.startswith(style + "\n"))
-                self.assertTrue(following.endswith(first))
+                # The full stop a cut may have added is left off the context.
+                self.assertTrue(following.endswith(first.rstrip(".")))
                 self.assertEqual(transcript, f"{first} {last}")
 
     def test_empty_style_disables_the_seed_but_preserves_stream_context(self):
