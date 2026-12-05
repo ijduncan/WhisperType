@@ -150,6 +150,14 @@ class MlxWhisper:
         self.model_dir = model_dir
         # mlx_whisper loads weights lazily on first use; do it now with a
         # second of silence so the first dictation isn't slowed by loading.
+        self.warm()
+
+    def warm(self) -> None:
+        """Run the whole model once on silence, touching all its weights.
+
+        After a while unused, macOS may page the weights out to disk, and the
+        next dictation then waits seconds for them to come back.
+        """
         self._decode(np.zeros(16000, dtype=np.float32), language="en")
 
     @cached_property
