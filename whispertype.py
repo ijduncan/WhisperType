@@ -548,6 +548,7 @@ class WhisperType:
         self.frames = []
         self._streamer = None
         self._model_lock = threading.Lock()  # one transcription at a time
+        self._model_used_at = time.monotonic()
         self.stream = None
         self._capture_thread = None
         self._capture_stop = None
@@ -782,6 +783,11 @@ class WhisperType:
 
         self.stream = stream
         self.recording = True
+        if (self.model is not None
+                and time.monotonic() - self._model_used_at > self.WARM_AFTER_IDLE_S):
+            threading.Thread(
+                target=self._warm_model, daemon=True, name="WhisperTypeWarm"
+            ).start()
         # Remember where the user was typing so the paste can go back there
         # even if a WhisperType window (overlay, Settings) became active.
         self._paste_target = self.keyboard.frontmost_app()
@@ -847,9 +853,42 @@ class WhisperType:
         return audio
 
     # -- transcription ------------------------------------------------------
+    # Idle long enough that the OS may have paged the model out to disk.
+    WARM_AFTER_IDLE_S = 60
+
+    def _warm_model(self):
+        """Bring an idle model back into memory while the user is speaking.
+
+        On a Mac short of memory, the first dictation after a quiet spell
+        otherwise waits 10 s or more for the weights to be read back in.
+        """
+        with self._model_lock:
+            model, engine = self.model, getattr(self, "engine", "ct2")
+            if model is None:
+                return
+            t0 = time.time()
+            try:
+                if engine == "mlx":
+                    model.warm()
+                else:
+                    segments, _ = model.transcribe(
+                        np.zeros(self.cfg["sample_rate"], dtype=np.float32),
+                        language=self.cfg["language"],
+                        vad_filter=False,
+                        without_timestamps=True,
+                        max_new_tokens=4,
+                    )
+                    list(segments)
+            except Exception as e:
+                print(f"[warm] skipped: {e}")
+                return
+            self._model_used_at = time.monotonic()
+            print(f"[warm] model ready in {time.time() - t0:.1f}s")
+
     def _transcribe_audio(self, audio, prompt=None):
         """Transcribe one stretch of audio; safe to call from any thread."""
         with self._model_lock:
+            self._model_used_at = time.monotonic()
             style = self.cfg.get("transcription_prompt", DEFAULT_TRANSCRIPTION_PROMPT)
             if getattr(self, "engine", "ct2") == "mlx":
                 initial_prompt = build_transcription_prompt(
@@ -1960,6 +1999,27 @@ def check():
         return 1
 
 
+class TimestampedLog:
+    """Prefix each line written to the log file with the time of day."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._line_start = True
+
+    def write(self, text):
+        out = []
+        for part in text.splitlines(keepends=True):
+            if self._line_start:
+                out.append(time.strftime("%H:%M:%S "))
+            out.append(part)
+            self._line_start = part.endswith("\n")
+        self._stream.write("".join(out))
+        return len(text)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def main():
     # A frozen app re-executes its own binary for multiprocessing helpers
     # (faster-whisper's resource tracker); without this each helper launches
@@ -1972,7 +2032,7 @@ def main():
         # bug reports) can find. CLI modes (--check, used by CI) keep stdout.
         try:
             log_path = os.path.expanduser("~/Library/Logs/WhisperType.log")
-            log = open(log_path, "a", buffering=1, encoding="utf-8")
+            log = TimestampedLog(open(log_path, "a", buffering=1, encoding="utf-8"))
             sys.stdout = sys.stderr = log
             print(f"--- WhisperType start {time.strftime('%Y-%m-%d %H:%M:%S')}")
         except OSError:
